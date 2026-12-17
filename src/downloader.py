@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
@@ -128,11 +130,11 @@ def _rescue_missing_tracks(
             str(target_dir.parent),
             "--no-write-index",
             *_format_search_args(convert_format),
+            "--artist-maybe-wrong",
             "--desperate",
             "--remove-ft",
             "--remove-brackets",
-            "--length-tol",
-            "-1",
+            "--length-tol=-1",
             "--no-skip-existing",
         ]
         return _run_sockseek(cmd)
@@ -306,6 +308,261 @@ def _prune_empty_new_dirs(before_dirs: set[Path], root: Path) -> None:
 def _run_sockseek(args: list[str]) -> int:
     proc = subprocess.run(args, check=False)
     return proc.returncode
+
+
+def _run_sockseek_capture(args: list[str], timeout: float = 25.0) -> str:
+    """Run a read-only sockseek query (e.g. --print json-all) and capture stdout safely."""
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        return proc.stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+_NON_STUDIO_FOLDER_RE = re.compile(
+    r"\b(?:live(?:\s+at|\s+in|\s+from)?|concert|opera\s+house|bootleg|karaoke|"
+    r"instrumental|8-?bit|tribute|cover(?:s)?|demos?|rehearsal|remixes)\b",
+    re.IGNORECASE,
+)
+_GENERIC_TRACK_TITLES = {"intro", "outro", "interlude", "skit", "untitled", "prologue", "epilogue"}
+
+
+def _pick_distinctive_track_title(tracks: list[Track]) -> str:
+    """Pick the most distinctive track title (for self-titled albums by Soulseek-filtered artists)."""
+    best = ""
+    for tr in tracks:
+        cleaned = re.sub(r"\s*[\(\[].*?[\)\]]", "", tr.title or "").strip()
+        cleaned = re.sub(r"\s+(?:feat\.?|ft\.?|featuring)\s+.*$", "", cleaned, flags=re.IGNORECASE).strip()
+        norm = _norm_text(cleaned)
+        if not norm or norm in _GENERIC_TRACK_TITLES or len(norm) < 4:
+            continue
+        if len(cleaned) > len(best):
+            best = cleaned
+    return best
+
+
+def _extract_candidate_folder(audio_files: list[dict]) -> str:
+    parents: list[str] = []
+    for f in audio_files:
+        raw = str(f.get("Filename") or "").replace("\\", "/").strip("/")
+        parent = posixpath.dirname(raw)
+        if parent:
+            parents.append(parent)
+    if not parents:
+        return ""
+    try:
+        common = posixpath.commonpath(parents)
+    except ValueError:
+        common = parents[0]
+    return common.strip("/")
+
+
+def _select_verified_album_links(
+    raw_json_output: str,
+    export: CollectionExport,
+    convert_format: str,
+    max_links: int = 3,
+) -> list[tuple[str, str, int]]:
+    """Score `--print json-all` album candidates and return up to max_links verified (slsk_url, username, track_count).
+
+    Protects against wrong-artist collisions and live/karaoke/bootleg folders when searching without
+    a Soulseek DMCA-filtered artist name.
+    """
+    start = raw_json_output.find("[")
+    end = raw_json_output.rfind("]")
+    if start == -1 or end <= start:
+        return []
+    try:
+        data = json.loads(raw_json_output[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, list):
+        return []
+
+    artist_norm = _norm_text(export.artist)
+    artist_tokens = [tok for tok in artist_norm.split() if len(tok) >= 2]
+    album_norm = _norm_text(export.album or export.name)
+    album_wants_non_studio = bool(_NON_STUDIO_FOLDER_RE.search(export.album or ""))
+    expected_count = max(export.total_tracks or 0, len(export.tracks))
+    pref_fmt = normalize_convert_format(convert_format)
+    pref_exts = {"mp3": {".mp3"}, "aiff": {".aiff", ".aif", ".flac"}, "flac": {".flac"}}.get(pref_fmt, {".flac"})
+
+    scored: list[tuple[float, str, str, int]] = []
+    seen_folders: set[tuple[str, str]] = set()
+
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        user_obj = item.get("User") or {}
+        username = str(user_obj.get("Username") or "").strip()
+        files = item.get("Files") or []
+        if not username or not isinstance(files, list):
+            continue
+
+        audio_files = [
+            f for f in files
+            if isinstance(f, dict) and Path(str(f.get("Filename") or "")).suffix.lower() in AUDIO_EXTENSIONS
+        ]
+        if not audio_files:
+            continue
+        folder = _extract_candidate_folder(audio_files)
+        if not folder:
+            continue
+        dedup_key = (username.lower(), folder.lower())
+        if dedup_key in seen_folders:
+            continue
+        seen_folders.add(dedup_key)
+
+        combined_paths_norm = _norm_text(folder + " " + " ".join(str(f.get("Filename") or "") for f in audio_files[:5]))
+        artist_hit = False
+        if not artist_norm:
+            artist_hit = True
+        elif artist_norm in combined_paths_norm:
+            artist_hit = True
+        elif artist_tokens:
+            hits = sum(1 for tok in artist_tokens if tok in combined_paths_norm)
+            artist_hit = (hits / len(artist_tokens)) >= 0.7
+
+        # Tracklist & duration match against expected tracks
+        track_ratio = 0.0
+        dur_diffs: list[int] = []
+        if export.tracks:
+            stems = [_norm_text(Path(str(f.get("Filename") or "").replace("\\", "/")).stem) for f in audio_files]
+            lengths = [int(f.get("Length") or 0) for f in audio_files]
+            used: set[int] = set()
+            matched = 0
+            for tr in export.tracks:
+                best_i = -1
+                best_s = 0.0
+                for idx, st in enumerate(stems):
+                    if idx in used:
+                        continue
+                    sc = _match_score(tr, st)
+                    if sc > best_s:
+                        best_s = sc
+                        best_i = idx
+                if best_i >= 0 and best_s >= 0.5:
+                    used.add(best_i)
+                    matched += 1
+                    if tr.duration_sec and tr.duration_sec > 0 and lengths[best_i] > 0:
+                        dur_diffs.append(abs(tr.duration_sec - lengths[best_i]))
+            track_ratio = matched / len(export.tracks)
+
+        # Hard safety guard: never download an unrelated artist's album!
+        if artist_norm and not artist_hit and track_ratio < 0.6:
+            continue
+
+        score = 0.0
+        if artist_hit:
+            score += 50.0
+        if album_norm and album_norm in _norm_text(folder):
+            score += 18.0
+        score += track_ratio * 40.0
+
+        if dur_diffs:
+            dur_diffs.sort()
+            med_diff = dur_diffs[len(dur_diffs) // 2]
+            if med_diff <= 8:
+                score += 18.0
+            elif med_diff <= 20:
+                score += 6.0
+            else:
+                score -= 12.0
+
+        if expected_count >= 2:
+            if len(audio_files) == expected_count:
+                score += 15.0
+            elif len(audio_files) < expected_count:
+                score -= 20.0
+            elif len(audio_files) > expected_count + 5:
+                score -= 10.0
+
+        if not album_wants_non_studio and _NON_STUDIO_FOLDER_RE.search(folder):
+            score -= 35.0
+
+        if user_obj.get("HasFreeUploadSlot"):
+            score += 10.0
+        try:
+            spd = float(user_obj.get("UploadSpeed") or 0.0)
+            score += min(10.0, max(0.0, spd))
+        except (TypeError, ValueError):
+            pass
+
+        exts = {Path(str(f.get("Filename") or "")).suffix.lower() for f in audio_files}
+        if exts & pref_exts:
+            score += 8.0
+
+        slsk_url = f"slsk://{username}/{folder}/"
+        scored.append((score, slsk_url, username, len(audio_files)))
+
+    scored.sort(key=lambda row: row[0], reverse=True)
+    return [(url, user, cnt) for _sc, url, user, cnt in scored[:max_links]]
+
+
+def _try_album_without_artist(
+    export: CollectionExport,
+    base_cmd: list[str],
+    cfg: PipelineConfig,
+    session_before_files: dict[Path, float],
+    convert_format: str,
+    expected_count: int,
+) -> tuple[int, list[Path]]:
+    """Bypass Soulseek central-server artist DMCA filters by searching album/track title and verifying artist locally."""
+    query = ""
+    if export.album and _norm_text(export.album) != _norm_text(export.artist):
+        safe_album = re.sub(r"\s+", " ", export.album.replace(",", " ")).strip()
+        if safe_album:
+            query = f"album={safe_album}"
+    elif export.tracks:
+        hint = _pick_distinctive_track_title(export.tracks)
+        safe_hint = re.sub(r"\s+", " ", hint.replace(",", " ")).strip()
+        if safe_hint:
+            query = f"title={safe_hint}"
+    if not query:
+        return (1, [])
+
+    print(t("dl_album_retry_no_artist"))
+    probe_cmd = [
+        base_cmd[0],
+        query,
+        "-a",
+        *base_cmd[1:],
+        "--print",
+        "json-all",
+    ]
+    if expected_count >= 2:
+        probe_cmd.extend(["--album-track-count", f"{expected_count}+"])
+
+    raw_json = _run_sockseek_capture(probe_cmd, timeout=25.0)
+    picks = _select_verified_album_links(raw_json, export, convert_format, max_links=3)
+    if not picks:
+        return (1, [])
+
+    for slsk_url, username, track_cnt in picks:
+        print(t("dl_album_verified_pick", user=username, count=track_cnt))
+        before_dirs = {p for p in cfg.output_dir.iterdir() if p.is_dir()} if cfg.output_dir.is_dir() else set()
+        dl_cmd = [
+            base_cmd[0],
+            slsk_url,
+            "-a",
+            "--incomplete-album-action",
+            "keep",
+            *base_cmd[1:],
+        ]
+        rc = _run_sockseek(dl_cmd)
+        new_audio = _new_audio_files(session_before_files, cfg.output_dir)
+        _prune_empty_new_dirs(before_dirs, cfg.output_dir)
+        if new_audio:
+            return (rc, new_audio)
+    return (1, [])
 
 
 def _build_album_query(export: CollectionExport) -> str:
@@ -484,7 +741,23 @@ def _execute_download(
         else:
             query = f"{tr.artist} - {tr.title}"
         print(t("dl_single_search", query=query))
-        return _run_sockseek([base_cmd[0], query, "-s", *base_cmd[1:]]), cfg.output_dir
+        rc = _run_sockseek([base_cmd[0], query, "-s", *base_cmd[1:]])
+        if not _new_audio_files(session_before_files, cfg.output_dir):
+            print(t("dl_single_retry"))
+            rc = _run_sockseek(
+                [
+                    base_cmd[0],
+                    query,
+                    "-s",
+                    *base_cmd[1:],
+                    "--artist-maybe-wrong",
+                    "--desperate",
+                    "--remove-ft",
+                    "--remove-brackets",
+                    "--length-tol=-1",
+                ]
+            )
+        return rc, cfg.output_dir
 
     if effective_kind == "playlist":
         target_dir = cfg.output_dir / csv_path.stem
@@ -493,7 +766,8 @@ def _execute_download(
         _verify_and_rescue_tracks(export, target_dir, cfg, session_before_files, convert_format)
         return rc, target_dir
 
-    # Full Album mode: try complete album folder first, verify track count, and rescue any missing tracks.
+    # Full Album mode: try complete album folder first, bypass artist server filters if 0 results,
+    # verify track count, and rescue any missing tracks.
     expected_count = max(export.total_tracks or 0, len(export.tracks))
     album_query = _build_album_query(export)
     album_cmd = [
@@ -515,6 +789,22 @@ def _execute_download(
     new_audio = _new_audio_files(session_before_files, cfg.output_dir)
     _prune_empty_new_dirs(before_dirs, cfg.output_dir)
 
+    # Pass 2: If artist+album yielded 0 files, the artist name may be filtered by the Soulseek server
+    # (common for major-label artists like Gorillaz, Pink Floyd, Beatles, etc.). Search by album title
+    # only and strictly verify artist + tracklist locally before downloading the exact slsk:// folder.
+    if not new_audio and export.artist:
+        rc2, new_audio2 = _try_album_without_artist(
+            export=export,
+            base_cmd=base_cmd,
+            cfg=cfg,
+            session_before_files=session_before_files,
+            convert_format=convert_format,
+            expected_count=expected_count,
+        )
+        if new_audio2:
+            rc = rc2
+            new_audio = new_audio2
+
     if rc == 0 and new_audio and (expected_count == 0 or len(new_audio) >= expected_count):
         print(t("dl_album_complete", got=len(new_audio), expected=expected_count or len(new_audio), dir=new_audio[0].parent))
         return 0, new_audio[0].parent
@@ -529,7 +819,16 @@ def _execute_download(
     if not new_audio:
         print(t("dl_album_fallback"))
         target_dir = cfg.output_dir / csv_path.stem
-        fallback_rc = _run_sockseek([base_cmd[0], str(csv_path), *base_cmd[1:]])
+        fallback_rc = _run_sockseek(
+            [
+                base_cmd[0],
+                str(csv_path),
+                *base_cmd[1:],
+                "--artist-maybe-wrong",
+                "--remove-ft",
+                "--remove-brackets",
+            ]
+        )
         _verify_and_rescue_tracks(export, target_dir, cfg, session_before_files, convert_format)
         return fallback_rc, target_dir
 

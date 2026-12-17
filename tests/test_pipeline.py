@@ -564,6 +564,9 @@ class DownloaderAndConverterTests(unittest.TestCase):
             self.assertEqual(rc_alb, 0)
             self.assertEqual(len(alb_calls), 2)
             self.assertIn("--desperate", alb_calls[1])
+            self.assertIn("--artist-maybe-wrong", alb_calls[1])
+            self.assertIn("--length-tol=-1", alb_calls[1])
+            self.assertNotIn("-1", alb_calls[1])
             self.assertIn("Mighty Heavy Load", alb_rescue_csv_contents[0])
             self.assertNotIn("Zion I", alb_rescue_csv_contents[0])
             self.assertNotIn("Length", alb_rescue_csv_contents[0])
@@ -1520,6 +1523,120 @@ class DownloadQueueTests(unittest.TestCase):
                     "https://open.spotify.com/album/ok3",
                 ],
             )
+
+    def test_soulseek_artist_filter_bypass_picks_verified_studio_album_and_retries_single_track(self) -> None:
+        import json as _json
+        from downloader import _pick_distinctive_track_title, _select_verified_album_links
+
+        export = CollectionExport(
+            kind="album",
+            name="Gorillaz - Demon Days",
+            artist="Gorillaz",
+            album="Demon Days",
+            total_tracks=3,
+            source_platform="spotify",
+            tracks=[
+                Track(artist="Gorillaz", title="Intro", album="Demon Days", duration_sec=67),
+                Track(artist="Gorillaz", title="Feel Good Inc.", album="Demon Days", duration_sec=222),
+                Track(artist="Gorillaz", title="Demon Days", album="Demon Days", duration_sec=268),
+            ],
+        )
+
+        # Self-titled helper skips generic "Intro" and picks distinctive title
+        self.assertEqual(_pick_distinctive_track_title(export.tracks), "Feel Good Inc.")
+
+        # 3 candidate folders: wrong artist, live bootleg (higher speed!), and true studio album
+        fake_candidates = [
+            {
+                "User": {"Username": "wrongband", "UploadSpeed": 20.0, "HasFreeUploadSlot": True},
+                "Files": [
+                    {"Filename": "Music\\Random Metal Band\\Demon Days\\01 - Song X.flac", "Length": 200},
+                    {"Filename": "Music\\Random Metal Band\\Demon Days\\02 - Song Y.flac", "Length": 210},
+                    {"Filename": "Music\\Random Metal Band\\Demon Days\\03 - Song Z.flac", "Length": 220},
+                ],
+            },
+            {
+                "User": {"Username": "livepeer", "UploadSpeed": 18.0, "HasFreeUploadSlot": True},
+                "Files": [
+                    {"Filename": "music\\Gorillaz\\Demon Days - Live at the Manchester Opera House (2006)\\01 - Intro.flac", "Length": 75},
+                    {"Filename": "music\\Gorillaz\\Demon Days - Live at the Manchester Opera House (2006)\\02 - Feel Good Inc.flac", "Length": 240},
+                    {"Filename": "music\\Gorillaz\\Demon Days - Live at the Manchester Opera House (2006)\\03 - Demon Days.flac", "Length": 295},
+                    {"Filename": "music\\Gorillaz\\Demon Days - Live at the Manchester Opera House (2006)\\04 - Hong Kong.flac", "Length": 400},
+                ],
+            },
+            {
+                "User": {"Username": "studiopeer", "UploadSpeed": 12.0, "HasFreeUploadSlot": True},
+                "Files": [
+                    {"Filename": "MUSIQUES\\Gorillaz\\Demon Days (2005)\\01 - Intro.flac", "Length": 67},
+                    {"Filename": "MUSIQUES\\Gorillaz\\Demon Days (2005)\\06 - Feel Good Inc.flac", "Length": 221},
+                    {"Filename": "MUSIQUES\\Gorillaz\\Demon Days (2005)\\15 - Demon Days.flac", "Length": 268},
+                ],
+            },
+        ]
+        raw_json = "status line\n" + _json.dumps(fake_candidates)
+        picks = _select_verified_album_links(raw_json, export, "flac")
+        # Must completely reject wrongband, and rank studiopeer ABOVE livepeer!
+        self.assertEqual(len(picks), 2)
+        self.assertEqual(picks[0], ("slsk://studiopeer/MUSIQUES/Gorillaz/Demon Days (2005)/", "studiopeer", 3))
+
+        # Full end-to-end downloader flow: Pass 1 (with artist) -> 0 files, Pass 2 -> verified slsk:// album succeeds!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config()
+            cfg.output_dir = root / "downloads"
+            cfg.lists_dir = root / "lists"
+            cfg.sockseek_bin = root / "sockseek"
+            cfg.sockseek_conf = root / "sockseek.conf"
+            cfg.sockseek_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            cfg.sockseek_conf.write_text("username=x\n", encoding="utf-8")
+
+            run_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str]) -> int:
+                run_cmds.append(cmd)
+                if cmd[1].startswith("slsk://studiopeer/"):
+                    alb_dir = cfg.output_dir / "Demon Days (2005)"
+                    alb_dir.mkdir(parents=True, exist_ok=True)
+                    (alb_dir / "01 - Intro.flac").write_bytes(b"1")
+                    (alb_dir / "06 - Feel Good Inc.flac").write_bytes(b"2")
+                    (alb_dir / "15 - Demon Days.flac").write_bytes(b"3")
+                    return 0
+                return 1  # Pass 1 (artist-filtered) fails with 0 results
+
+            with patch("downloader._run_sockseek", side_effect=fake_run):
+                with patch("downloader._run_sockseek_capture", return_value=raw_json) as mock_cap:
+                    with patch("downloader._open_in_finder"):
+                        rc = download_collection(export, cfg, open_finder=False, auto_tag=False)
+
+            self.assertEqual(rc, 0)
+            mock_cap.assert_called_once()
+            self.assertEqual(mock_cap.call_args[0][0][1], "album=Demon Days")
+            self.assertEqual(len(run_cmds), 2)
+            self.assertEqual(run_cmds[1][1], "slsk://studiopeer/MUSIQUES/Gorillaz/Demon Days (2005)/")
+
+            # Single-track mode: Pass 1 returns 0 -> retries automatically with --artist-maybe-wrong & --length-tol=-1
+            single = CollectionExport(
+                kind="single_track",
+                name="Gorillaz - Feel Good Inc.",
+                tracks=[Track(artist="Gorillaz", title="Feel Good Inc.", duration_sec=222)],
+            )
+            single_cmds: list[list[str]] = []
+
+            def fake_single(cmd: list[str]) -> int:
+                single_cmds.append(cmd)
+                if "--artist-maybe-wrong" in cmd:
+                    (cfg.output_dir / "Feel Good Inc.flac").write_bytes(b"OK")
+                    return 0
+                return 1
+
+            with patch("downloader._run_sockseek", side_effect=fake_single):
+                with patch("downloader._open_in_finder"):
+                    rc_s = download_collection(single, cfg, open_finder=False, auto_tag=False)
+
+            self.assertEqual(rc_s, 0)
+            self.assertEqual(len(single_cmds), 2)
+            self.assertIn("--artist-maybe-wrong", single_cmds[1])
+            self.assertIn("--length-tol=-1", single_cmds[1])
 
 
 if __name__ == "__main__":
